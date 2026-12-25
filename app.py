@@ -30,6 +30,7 @@ os.environ["NO_PROXY"] = "127.0.0.1,localhost," + os.environ.get("NO_PROXY", "")
 os.environ["no_proxy"] = "127.0.0.1,localhost," + os.environ.get("no_proxy", "")
 
 import requests
+import db_data
 
 # ── Configuration Constants ──────────────────────────────────────────────────
 BASE_DIR        = Path(__file__).parent.resolve()
@@ -100,6 +101,10 @@ PUBLIC_PAPER_FIELDS = (
     "teacher_name",
     "uploaded_at",
 )
+
+
+# Fields persisted in local cache (includes upstream Google Drive file ID in "link" when provided)
+CACHED_PAPER_FIELDS = PUBLIC_PAPER_FIELDS + ("link",)
 
 
 # ── Name Normalization & Teacher Matching ─────────────────────────────────────
@@ -228,11 +233,11 @@ def get_cached_papers() -> list[dict]:
 
 
 def save_papers_cache(papers: list[dict]):
-    """Save paper array to local cache file with private fields pruned."""
+    """Save paper array to local cache file while preserving optional Google Drive link ID."""
     try:
         sanitized = []
         for p in papers:
-            sanitized.append({k: p[k] for k in PUBLIC_PAPER_FIELDS if k in p})
+            sanitized.append({k: p[k] for k in CACHED_PAPER_FIELDS if k in p})
         with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump({"ts": time.time(), "papers": sanitized}, f, indent=2)
     except Exception as e:
@@ -418,6 +423,23 @@ class ArchivistHandler(SimpleHTTPRequestHandler):
             self.handle_get_status()
             return
 
+        elif path == "/api/db/schema":
+            self.handle_get_db_schema()
+            return
+
+        elif path == "/api/db/all":
+            self.handle_get_db_all(parsed.query)
+            return
+
+        elif path == "/api/db/export":
+            self.handle_get_db_export(parsed.query)
+            return
+
+        elif path.startswith("/api/db/"):
+            table_name = path[len("/api/db/"):].strip("/")
+            self.handle_get_db_table(table_name, parsed.query)
+            return
+
         elif path.startswith("/api/view/"):
             paper_id = path[len("/api/view/"):]
             self.handle_view_paper(paper_id, as_attachment=False)
@@ -507,10 +529,20 @@ class ArchivistHandler(SimpleHTTPRequestHandler):
                 or q_clean in (p.get("batch") or "").lower()
             ]
 
-        # Prune internal and upstream identifiers before transmitting to client
+        # Expose public paper fields plus proxy and Google Drive links
+        base_url = self._get_base_url()
         sanitized = []
         for p in filtered:
-            sanitized.append({k: p[k] for k in PUBLIC_PAPER_FIELDS if k in p})
+            item = {k: p[k] for k in PUBLIC_PAPER_FIELDS if k in p}
+            pid = p.get("id")
+            if pid is not None:
+                item["view_url"] = f"{base_url}/api/view/{pid}"
+                item["download_url"] = f"{base_url}/api/download-paper/{pid}"
+            gdrive_id, gdrive_view, gdrive_dl = db_data.extract_gdrive_urls(p.get("link") or "")
+            item["gdrive_file_id"] = gdrive_id
+            item["gdrive_view_url"] = gdrive_view
+            item["gdrive_download_url"] = gdrive_dl
+            sanitized.append(item)
 
         self.end_json({"total": len(sanitized), "papers": sanitized})
 
@@ -528,6 +560,161 @@ class ArchivistHandler(SimpleHTTPRequestHandler):
             "cache_file_exists": CACHE_FILE.exists()
         }
         self.end_json(stats)
+
+    def end_text(self, text: str, content_type: str, filename: str = "", status: int = 200):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _get_base_url(self) -> str:
+        proto = (self.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "https" if os.environ.get("VERCEL") else "http"
+        host = (self.headers.get("x-forwarded-host") or self.headers.get("host") or "").split(",")[0].strip()
+        if not host:
+            return ""
+        return f"{proto}://{host}"
+
+    def _get_db_dataset(self, include_base_url: bool = True) -> dict:
+        dataset = db_data.get_dataset_cached(
+            cache_file=CACHE_FILE,
+            get_cached_papers_fn=get_cached_papers,
+            pdf_cache_dir=PDF_CACHE_DIR,
+            honorifics=HONORIFICS,
+            safe_name_fn=safe_name,
+            build_filename_fn=build_filename,
+        )
+        if include_base_url:
+            return db_data.with_base_url(dataset, self._get_base_url())
+        return dataset
+
+    def handle_get_db_schema(self):
+        dataset = self._get_db_dataset()
+        self.end_json(db_data.build_schema_payload(dataset))
+
+    def handle_get_db_all(self, query_string: str):
+        params = parse_qs(query_string)
+        include_papers = params.get("include_papers", ["true"])[0].lower() != "false"
+        dataset = self._get_db_dataset()
+        if include_papers:
+            payload = dataset
+        else:
+            payload = {
+                "database": dataset["database"],
+                "dialect": dataset["dialect"],
+                "tables": {k: v for k, v in dataset["tables"].items() if k != "papers"},
+            }
+        self.end_json(payload)
+
+    def handle_get_db_export(self, query_string: str):
+        params = parse_qs(query_string)
+        fmt = (params.get("format", ["sql"])[0] or "sql").lower()
+        dataset = self._get_db_dataset()
+
+        if fmt == "sql":
+            sql_text = db_data.generate_tsql_ddl_and_seed(dataset)
+            self.end_text(
+                sql_text,
+                "application/sql; charset=utf-8",
+                filename=f"{db_data.DB_NAME}_seed.sql",
+            )
+            return
+
+        if fmt == "json":
+            self.end_text(
+                json.dumps(dataset, indent=2),
+                "application/json; charset=utf-8",
+                filename=f"{db_data.DB_NAME}_all.json",
+            )
+            return
+
+        if fmt == "csv":
+            table_name = (params.get("table", [""])[0] or "").strip()
+            if table_name not in db_data.TABLE_META:
+                self.end_json(
+                    {
+                        "error": f"Unknown or missing table '{table_name}'.",
+                        "valid_tables": db_data.TABLE_ORDER,
+                    },
+                    404 if table_name else 400,
+                )
+                return
+            csv_text = db_data.table_to_csv_text(table_name, dataset["tables"][table_name])
+            self.end_text(
+                csv_text,
+                "text/csv; charset=utf-8",
+                filename=f"{table_name}.csv",
+            )
+            return
+
+        self.end_json(
+            {"error": f"Unsupported format '{fmt}'. Use sql, json, or csv."},
+            400,
+        )
+
+    def handle_get_db_table(self, table_name: str, query_string: str):
+        if table_name not in db_data.TABLE_META:
+            self.end_json(
+                {
+                    "error": f"Table '{table_name}' not found.",
+                    "valid_tables": db_data.TABLE_ORDER,
+                },
+                404,
+            )
+            return
+
+        params = parse_qs(query_string)
+        dataset = self._get_db_dataset()
+        rows = dataset["tables"][table_name]
+
+        q_filter = (params.get("q", [""])[0] or "").strip().lower()
+        campus_filter = (params.get("campus", [""])[0] or "").strip().lower()
+
+        filtered = rows
+        if campus_filter and campus_filter != "all":
+            matching_campus_ids = {
+                c["campus_id"]
+                for c in dataset["tables"]["campuses"]
+                if campus_filter in c["campus_name"].lower() or campus_filter == c["campus_code"].lower()
+            }
+            if "campus_id" in db_data.TABLE_META[table_name]["columns"]:
+                filtered = [r for r in filtered if r.get("campus_id") in matching_campus_ids]
+            elif "primary_campus_id" in db_data.TABLE_META[table_name]["columns"]:
+                filtered = [r for r in filtered if r.get("primary_campus_id") in matching_campus_ids]
+
+        if q_filter:
+            filtered = [
+                r for r in filtered
+                if any(q_filter in str(v).lower() for v in r.values() if v is not None)
+            ]
+
+        total = len(filtered)
+        try:
+            offset = max(0, int(params.get("offset", ["0"])[0]))
+            limit_raw = params.get("limit", [None])[0]
+            limit = min(5000, max(1, int(limit_raw))) if limit_raw is not None else total
+        except ValueError:
+            self.end_json({"error": "Invalid limit or offset integer parameter."}, 400)
+            return
+
+        sliced = filtered[offset:offset + limit] if limit > 0 else []
+        self.end_json({
+            "database": dataset["database"],
+            "dialect": dataset["dialect"],
+            "table": table_name,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "returned": len(sliced),
+            "columns": db_data.TABLE_META[table_name]["columns"],
+            "rows": sliced,
+        })
 
     def handle_get_status(self):
         downloaded_count = 0
